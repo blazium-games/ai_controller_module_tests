@@ -1,0 +1,7 @@
+.godot/
+results/
+*.uid
+*.log
+tmp/
+__pycache__/
+blazium/

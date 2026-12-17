@@ -1,0 +1,146 @@
+name: AI Controller Module Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      blazium_ref:
+        description: "Blazium engine git ref override for all branches"
+        required: false
+        default: ""
+        type: string
+      blazium_43_ref:
+        description: "Blazium 4.3 (blazium-dev) git ref override"
+        required: false
+        default: ""
+        type: string
+      blazium_48_ref:
+        description: "Blazium 4.8 (blazium_4.8) git ref override"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: ai_controller_module_tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build editor and run AI Controller suites (${{ matrix.blazium_branch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        blazium_branch:
+          - blazium_4.8
+    steps:
+      - name: Checkout test project
+        uses: actions/checkout@v4
+
+      - name: Checkout Blazium engine
+        uses: actions/checkout@v4
+        with:
+          repository: blazium-games/blazium
+          ref: ${{ matrix.blazium_branch == 'blazium-dev' && (github.event.inputs.blazium_43_ref || github.event.inputs.blazium_ref || 'blazium-dev') || (github.event.inputs.blazium_48_ref || github.event.inputs.blazium_ref || 'blazium_4.8') }}
+          path: blazium
+          submodules: recursive
+
+      - name: Keep engine checkout out of project scan
+        run: touch blazium/.gdignore
+
+      - name: Free disk space on runner
+        run: sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-bin
+
+      - name: Setup Python and SCons
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SCons
+        run: python -m pip install scons zstandard
+
+      - name: Cache SCons build objects
+        uses: actions/cache@v4
+        with:
+          path: blazium/.scons_cache
+          key: scons-linux-${{ matrix.blazium_branch }}-ai_controller-${{ hashFiles('blazium/SConstruct', 'blazium/modules/ai_controller/**') }}
+          restore-keys: |
+            scons-linux-${{ matrix.blazium_branch }}-ai_controller-
+            scons-linux-${{ matrix.blazium_branch }}-
+
+      - name: Build editor with ai_controller and Autowork
+        working-directory: blazium
+        run: |
+          EXTRA_BRANCH_FLAGS=""
+          if [ "${{ matrix.blazium_branch }}" = "blazium_4.8" ]; then
+            EXTRA_BRANCH_FLAGS="accesskit=no"
+          fi
+          python -m SCons platform=linuxbsd target=editor debug_symbols=no tests=no module_autowork_enabled=yes module_ai_controller_enabled=yes module_websocket_enabled=yes $EXTRA_BRANCH_FLAGS cache_path=.scons_cache cache_limit=5 redirect_build_objects=no -j$(nproc)
+
+      - name: Export editor binary path
+        run: |
+          BIN=$(ls -1 blazium/bin/blazium.linuxbsd.editor* | head -n 1)
+          if [ -z "$BIN" ]; then
+            ls -la blazium/bin || true
+            echo "Editor binary not found under blazium/bin" >&2
+            exit 1
+          fi
+          chmod +x "$BIN"
+          echo "BLAZIUM_BIN=$PWD/$BIN" >> "$GITHUB_ENV"
+          echo "Using editor: $PWD/$BIN"
+
+      - name: Run AI Controller Autowork suites
+        timeout-minutes: 25
+        run: |
+          mkdir -p results
+          LOG_OUT="results/stdout.log"
+          LOG_ERR="results/stderr.log"
+          set +e
+          "$BLAZIUM_BIN" --headless --path "$PWD" -s run_tests.gd --aw-junit=results/junit.xml >"$LOG_OUT" 2>"$LOG_ERR" &
+          PID=$!
+          SUMMARY_SEEN=0
+          WAITED_AFTER_SUMMARY=0
+          while kill -0 $PID 2>/dev/null; do
+            sleep 2
+            if [ $SUMMARY_SEEN -eq 0 ] && grep -q "AUTOWORK TEST SUMMARY" "$LOG_OUT" 2>/dev/null; then
+              SUMMARY_SEEN=1
+            fi
+            if [ $SUMMARY_SEEN -eq 1 ]; then
+              WAITED_AFTER_SUMMARY=$((WAITED_AFTER_SUMMARY + 2))
+              if [ $WAITED_AFTER_SUMMARY -ge 15 ]; then
+                echo "Headless editor did not exit within 15s after AUTOWORK TEST SUMMARY; terminating."
+                kill -9 $PID 2>/dev/null || true
+                break
+              fi
+            fi
+          done
+          wait $PID
+          EXIT_CODE=$?
+          set -e
+          cat "$LOG_OUT" || true
+          cat "$LOG_ERR" >&2 || true
+          if ! grep -q "AUTOWORK TEST SUMMARY" "$LOG_OUT"; then
+            echo "Autowork runner did not produce AUTOWORK TEST SUMMARY (exit=$EXIT_CODE)" >&2
+            exit 1
+          fi
+          if ! grep -Eq 'Failing Asserts:\s*(None!|0)\s*$' "$LOG_OUT"; then
+            echo "Autowork runner reported failing asserts" >&2
+            exit 1
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai_controller-results-${{ matrix.blazium_branch }}
+          path: results/
+          if-no-files-found: ignore
