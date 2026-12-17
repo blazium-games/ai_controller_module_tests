@@ -106,9 +106,9 @@ func test_neuro_controller_strict_defaults_and_wrappers() -> void:
 
 	var good_act := AIAction.create("wave", "Wave hello", AIAction.schema_object({}))
 	assert_eq(neuro.register_neuro_actions([good_act]), OK)
-	assert_has(neuro.get_registered_action_names(), "wave")
+	assert_has(Array(neuro.get_registered_action_names()), "wave")
 
 	neuro.send_neuro_context("Player entered room", true)
 	neuro.force_neuro_actions("Idle", "Wave now", PackedStringArray(["wave"]), false, AIControllerProtocol.PRIORITY_LOW)
 	neuro.unregister_neuro_actions(PackedStringArray(["wave"]))
-	assert_does_not_have(neuro.get_registered_action_names(), "wave")
+	assert_does_not_have(Array(neuro.get_registered_action_names()), "wave")
